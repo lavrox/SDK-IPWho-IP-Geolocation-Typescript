@@ -1,7 +1,7 @@
 {
   "name": "@ipwho/ipwho",
   "version": "2.0.0",
-  "description": "Official TypeScript/JavaScript SDK for the IPWho IP geolocation API (lookup, me, bulk).",
+  "description": "Official TypeScript/JavaScript SDK for the IPWho API: IP geolocation with ASN, timezone and currency data, plus bulk lookup.",
   "type": "module",
   "main": "./src/ipwho.js",
   "types": "./src/ipwho.d.ts",
@@ -63,7 +63,6 @@
     "ipapicom",
     "ip2location",
     "ip-lookup",
-    "proxy-detection",
     "vpn detection",
     "api",
     "geolocation-api",
