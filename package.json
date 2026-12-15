@@ -1,6 +1,6 @@
 {
   "name": "@ipwho/ipwho",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Official TypeScript/JavaScript SDK for the IPWho IP geolocation API (lookup, me, bulk).",
   "type": "module",
   "main": "./src/ipwho.js",
@@ -15,8 +15,12 @@
     "src/ipwho.js",
     "src/ipwho.d.ts",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
+  "scripts": {
+    "test": "node --test test/client.test.mjs"
+  },
   "license": "MIT",
   "homepage": "https://www.ipwho.org",
   "repository": {
