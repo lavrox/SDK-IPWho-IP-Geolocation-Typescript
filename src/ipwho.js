@@ -1,9 +1,10 @@
 /**
- * IPWho API SDK v1.0.0 — JavaScript/TypeScript
+ * IPWho API SDK v3.0.0 — JavaScript/TypeScript
  * ==============================================
  *
  * Enterprise-grade IP Geolocation API client.
- * ESM with JSDoc types. Works in Node.js 18+ and modern browsers.
+ * ESM with JSDoc types. For Node.js 18+. It can't be called from a web page on
+ * another website: the API only accepts browser requests from its own sites.
  *
  * Endpoints:
  *   - lookup(ip)   — geolocation for a specific IPv4/IPv6 address
@@ -185,6 +186,8 @@ export class APIResponseError extends IPWhoError {
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
 /**
  * Map raw JSON data into a GeoLocation object.
  * @param {object|null} d
@@ -327,13 +330,10 @@ function toGeoData(d) {
  * @returns {IpGeoResponse}
  */
 function toIpGeoResponse(payload) {
-  const data = payload.data && typeof payload.data === 'object'
-    ? toGeoData(payload.data)
-    : null;
-  // Preserve bulk responseArray (already mapped to IpGeoResponse objects by the caller).
-  if (data && payload.data && Array.isArray(payload.data.responseArray)) {
-    data.responseArray = payload.data.responseArray;
+  if (payload.data != null && !isObject(payload.data)) {
+    throw new APIResponseError('Invalid response: data must be an object or null');
   }
+  const data = payload.data == null ? null : toGeoData(payload.data);
   return {
     success: payload.success ?? false,
     data,
@@ -342,15 +342,35 @@ function toIpGeoResponse(payload) {
 }
 
 /**
+ * Build one bulk result. The API sends bulk rows flat:
+ * `{ success, ip, geoLocation, ... }`, or `{ success: false, ip, message }`.
+ * @param {object} row
+ * @returns {IpGeoResponse}
+ */
+function toBulkRow(row) {
+  if (!isObject(row)) {
+    throw new APIResponseError('Invalid bulk response: expected a row object');
+  }
+  if ('data' in row || !('ip' in row)) {
+    return toIpGeoResponse(row);
+  }
+  return {
+    success: row.success ?? false,
+    data: toGeoData(row),
+    message: row.message ?? null,
+  };
+}
+
+/**
  * Build query parameters for lookup / me endpoints.
- * @param {string} apiKey
+ * The API key is not a query parameter: it is sent in a request header.
  * @param {string} format
  * @param {string|null} fields
  * @returns {Record<string,string>}
  */
-function buildParams(apiKey, format, fields) {
+function buildParams(format, fields) {
   /** @type {Record<string,string>} */
-  const params = { apiKey };
+  const params = {};
   if (format !== 'json') {
     params.format = format;
   }
@@ -368,10 +388,15 @@ function buildParams(apiKey, format, fields) {
 async function errorMessage(response) {
   try {
     const body = await response.json();
-    return body.message || response.statusText;
-  } catch {
+    return errorDetail(body) || response.statusText || `HTTP ${response.status}`;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
     return response.statusText || `HTTP ${response.status}`;
   }
+}
+
+function errorDetail(body) {
+  return [body?.message, body?.error].find((value) => typeof value === 'string' && value);
 }
 
 // ── Client ───────────────────────────────────────────────────────────
@@ -395,10 +420,16 @@ export class IPWhoClient {
    * @param {number}  [options.timeout] - Request timeout in ms (default 30000).
    */
   constructor(apiKey, options = {}) {
-    if (!apiKey) {
+    const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!key) {
       throw new IPWhoError('apiKey is required');
     }
-    this.#apiKey = apiKey;
+    // The key is sent in a header. Reject it here, without repeating it, rather
+    // than let the HTTP client quote it in an error message.
+    if (/[^\x20-\x7e]/.test(key)) {
+      throw new IPWhoError('apiKey contains characters that are not allowed');
+    }
+    this.#apiKey = key;
     this.#baseUrl = (options.baseUrl || IPWhoClient.DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.#timeout = options.timeout ?? 30000;
   }
@@ -420,7 +451,7 @@ export class IPWhoClient {
   async lookup(ip, options = {}) {
     const format = options.format || 'json';
     const fields = Array.isArray(options.fields) ? options.fields.join(',') : (options.fields || null);
-    const params = buildParams(this.#apiKey, format, fields);
+    const params = buildParams(format, fields);
     return this.#get(`/ip/${encodeURIComponent(ip)}`, params, format);
   }
 
@@ -436,7 +467,7 @@ export class IPWhoClient {
   async me(options = {}) {
     const format = options.format || 'json';
     const fields = Array.isArray(options.fields) ? options.fields.join(',') : (options.fields || null);
-    const params = buildParams(this.#apiKey, format, fields);
+    const params = buildParams(format, fields);
     return this.#get('/me', params, format);
   }
 
@@ -444,7 +475,9 @@ export class IPWhoClient {
    * Batch-lookup multiple IP addresses.
    *
    * @param {string[]} ips - List of IPv4 or IPv6 addresses.
-   * @returns {Promise<IpGeoResponse>}  Response with `data.responseArray` of `GeoData`.
+   * @returns {Promise<IpGeoResponse>}  Response with `data.responseArray`: one
+   *   `IpGeoResponse` per address. Check each row's `success`. A failed row can
+   *   carry a `message` and an IP, or have null data on a legacy response.
    * @throws {APIResponseError}
    */
   async bulk(ips) {
@@ -452,8 +485,7 @@ export class IPWhoClient {
       throw new IPWhoError('ips must not be empty');
     }
     const bulkParam = ips.join(',');
-    const params = { apiKey: this.#apiKey };
-    return this.#get(`/bulk/${encodeURIComponent(bulkParam)}`, params, 'json');
+    return this.#get(`/bulk/${encodeURIComponent(bulkParam)}`, {}, 'json');
   }
 
   // ── internal ────────────────────────────────────────────────────
@@ -466,85 +498,84 @@ export class IPWhoClient {
    * @returns {Promise<IpGeoResponse>}
    */
   async #get(path, params, format) {
-    const url = new URL(`${this.#baseUrl}${path}`);
+    let url;
+    try {
+      url = new URL(`${this.#baseUrl}${path}`);
+    } catch {
+      throw new APIResponseError('Invalid request URL');
+    }
     for (const [key, value] of Object.entries(params)) {
       url.searchParams.set(key, value);
     }
 
-    /** @type {Response} */
-    let response;
+    let payload;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#timeout);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.#timeout);
-      response = await fetch(url.toString(), {
+      const response = await fetch(url.toString(), {
         signal: controller.signal,
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'ipwho-js-sdk/1.0.0',
+          Authorization: `Bearer ${this.#apiKey}`,
+          'User-Agent': 'ipwho-js-sdk/3.0.0',
         },
       });
-      clearTimeout(timer);
-    } catch (err) {
-      throw new APIResponseError(`Request failed: ${err.message}`);
-    }
-
-    // Rate limit
-    if (response.status === 429) {
-      const msg = await errorMessage(response);
-      throw new RateLimitError(msg);
-    }
-
-    // Not found
-    if (response.status === 404) {
-      const msg = await errorMessage(response);
-      throw new InvalidIPError(msg);
-    }
-
-    // Other HTTP errors
-    if (!response.ok) {
-      const msg = await errorMessage(response);
-      throw new APIResponseError(`HTTP ${response.status}: ${msg}`);
-    }
-
-    // Non-JSON: wrap raw text
-    if (format !== 'json') {
-      return {
-        success: true,
-        data: {
-          ip: await response.text(),
-          geoLocation: null,
-          timezone: null,
-          flag: null,
-          currency: null,
-          connection: null,
-          security: null,
-          userAgent: null,
-        },
-        message: null,
-      };
-    }
-
-    // JSON success path
-    let payload;
-    try {
+      if (!response.ok) {
+        const message = this.#redact(await errorMessage(response));
+        if (response.status === 429) throw new RateLimitError(message);
+        if (response.status === 404) throw new InvalidIPError(message);
+        throw new APIResponseError(`HTTP ${response.status}: ${message}`);
+      }
+      if (format !== 'json') {
+        return toIpGeoResponse({ success: true, data: { ip: await response.text() } });
+      }
       payload = await response.json();
-    } catch {
-      throw new APIResponseError('Invalid JSON response');
+    } catch (err) {
+      if (controller.signal.aborted) throw new APIResponseError('Request timed out');
+      if (err instanceof IPWhoError) throw err;
+      if (err instanceof SyntaxError) throw new APIResponseError('Invalid JSON response');
+      const detail = typeof err?.message === 'string' ? err.message : 'network error';
+      throw new APIResponseError(`Request failed: ${this.#redact(detail)}`);
+    } finally {
+      clearTimeout(timer);
     }
 
-    // Even 200s can carry a logical error
+    if (!isObject(payload)) throw new APIResponseError('Invalid response: expected an object');
     if (payload.success === false) {
-      throw new APIResponseError(payload.message || 'API returned success=false');
+      throw new APIResponseError(this.#redact(errorDetail(payload) || 'API returned success=false'));
     }
-
-    // Bulk response: data contains responseArray
-    if (payload.data && Array.isArray(payload.data.responseArray)) {
-      payload.data.responseArray = payload.data.responseArray.map(
-        (item) => toIpGeoResponse(item)
-      );
+    const rows = payload.data?.responseArray;
+    if (path.startsWith('/bulk/') && !Array.isArray(rows)) {
+      throw new APIResponseError('Invalid bulk response: expected responseArray');
     }
+    const result = toIpGeoResponse(payload);
+    if (result.data && Array.isArray(rows)) {
+      result.data.responseArray = rows.map((row) => {
+        const entry = toBulkRow(row);
+        entry.message = this.#responseMessage(entry.message);
+        return entry;
+      });
+    }
+    result.message = this.#responseMessage(result.message);
+    return result;
+  }
 
-    return toIpGeoResponse(payload);
+  #responseMessage(message) {
+    if (message === null) return null;
+    if (typeof message !== 'string') {
+      throw new APIResponseError('Invalid response: message must be a string or null');
+    }
+    return this.#redact(message);
+  }
+
+  #redact(message) {
+    const key = this.#apiKey;
+    const variants = new Set([key, encodeURIComponent(key), new URLSearchParams({ key }).toString().slice(4),
+      JSON.stringify(key).slice(1, -1)]);
+    for (const value of [...variants].sort((a, b) => b.length - a.length)) {
+      message = message.replaceAll(value, '[redacted]');
+    }
+    return message;
   }
 }
 
